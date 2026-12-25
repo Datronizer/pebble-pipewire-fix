@@ -1,0 +1,16 @@
+Package: pebble-v3-pipewire-fix
+Version: 1.0.0-1
+Section: sound
+Priority: optional
+Architecture: all
+Multi-Arch: foreign
+Depends: wireplumber (>= 0.5.0), pipewire (>= 1.0.0)
+Maintainer: pebble-v3-pipewire-fix Maintainers <noreply@example.invalid>
+Description: WirePlumber software-mixer fix for Creative Pebble V3 USB speakers
+ Installs a system-wide WirePlumber 0.5 configuration drop-in for the Creative
+ Pebble V3 (USB 041e:3272) that enables api.alsa.soft-mixer and
+ api.alsa.disable-mixer-path.
+ .
+ This works around a UAC 1.0 Feature Unit firmware defect in the Pebble V3
+ where ALSA hardware volume and mute control transfers silence or crash the
+ speaker until power-cycled.

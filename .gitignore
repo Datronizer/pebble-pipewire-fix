@@ -1,0 +1,3 @@
+dist/
+*.deb
+*.deb.sha256
