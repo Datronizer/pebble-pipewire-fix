@@ -4,4 +4,4 @@ pebble-v3-pipewire-fix (1.0.0-1) trixie; urgency=medium
   * Force software volume/mute and disable hardware mixer paths for the
     Creative Pebble V3 (USB 041e:3272).
 
- -- pebble-v3-pipewire-fix Maintainers <noreply@example.invalid>  Thu, 24 Dec 2026 00:00:00 +0000
+ -- Datronizer <Datronizer@users.noreply.github.com>  Thu, 24 Dec 2026 00:00:00 +0000

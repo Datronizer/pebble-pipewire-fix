@@ -1,6 +1,8 @@
 # Creative Pebble V3 PipeWire / WirePlumber Fix (Debian 13)
 
-A system-wide WirePlumber 0.5 configuration fix and Debian (`.deb`) package for **Creative Pebble V3** USB speakers (`041e:3272`) on **Debian 13 (trixie)** running PipeWire and WirePlumber.
+[![CI](https://github.com/Datronizer/pebble-pipewire-fix/actions/workflows/ci.yml/badge.svg)](https://github.com/Datronizer/pebble-pipewire-fix/actions/workflows/ci.yml)
+
+A system-wide WirePlumber 0.5 configuration fix and reproducible Debian (`.deb`) package for **Creative Pebble V3** USB speakers (`041e:3272`) on **Debian 13 (trixie)** (and other Linux distributions running PipeWire + WirePlumber 0.5+).
 
 ## Problem
 
@@ -48,42 +50,45 @@ monitor.alsa.rules = [
 
 ## Security Model
 
-* **Declarative configuration only**: The installed fix is a single static SPA-JSON file — no executable hooks, daemons, kernel modules, or Lua scripts.
-* **Zero root code execution in `.deb`**: The Debian package intentionally contains **no maintainer scripts** (`preinst`, `postinst`, `prerm`, `postrm`, `config`, or `triggers`), includes `DEBIAN/md5sums` for `dpkg --verify` integrity checks, uses deterministic `SOURCE_DATE_EPOCH` timestamps for bit-for-bit reproducible builds, and packages all files as `root:root` (`0644`/`0755`).
-* **Strict hardware scoping**: Rules only match anchored `device.name = "~^alsa_card\\..+"` with `device.bus = "usb"`, `device.vendor.id = "0x041e"`, and `device.product.id = "0x3272"`. Even if an untrusted USB device spoofed `041e:3272`, the worst-case effect is software volume scaling on that device alone.
-* **Hardened helper scripts**: All scripts run under `#!/bin/bash -p` (ignoring `BASH_ENV` and exported shell functions), `set -euo pipefail`, fixed `PATH`/`IFS`/`LC_ALL=C`, and `umask 022`. `install.sh` embeds the static config inline (no untrusted external file reads as root), verifies directory ownership/permissions top-down, rejects symlinks, installs atomically, and never executes user-session commands from `root`.
+See [SECURITY.md](SECURITY.md) for the full threat model and verification instructions. Highlights:
 
-## Option 1: Build and Install the `.deb` Package (Recommended)
+* **Declarative configuration only**: Installs a single static SPA-JSON file — no executable hooks, daemons, kernel modules, or Lua scripts.
+* **Zero root code execution in `.deb`**: The Debian package intentionally contains **no maintainer scripts** (`preinst`, `postinst`, `prerm`, `postrm`, `config`, or `triggers`), includes `DEBIAN/md5sums` for `dpkg --verify`, uses `SOURCE_DATE_EPOCH` for bit-for-bit reproducible builds, and packages all files as `root:root` (`0644`/`0755`).
+* **Strict hardware scoping**: Rules only match anchored `device.name = "~^alsa_card\\..+"` with `device.bus = "usb"`, `device.vendor.id = "0x041e"`, and `device.product.id = "0x3272"`.
+* **Hardened helper scripts**: All scripts run under `#!/bin/bash -p`, `set -euo pipefail`, fixed `PATH`/`IFS`/`LC_ALL=C`, and `umask 022`, with symlink/ownership checks and atomic writes.
 
-This installs the vendor drop-in at `/usr/share/wireplumber/wireplumber.conf.d/51-pebble-v3-soft-mixer.conf` (matching Debian's WirePlumber packaging layout) and cleanly removes it on `apt remove`.
+## Option 1: Install a Pre-Built `.deb` from GitHub Releases (Easiest on Debian 13)
 
-> **Note if switching from `scripts/install.sh`:** WirePlumber gives `/etc/wireplumber/wireplumber.conf.d/` precedence over `/usr/share/wireplumber/wireplumber.conf.d/`. Run `sudo ./scripts/uninstall.sh` first so an `/etc` copy does not shadow the `.deb`-managed file. (To intentionally override a `/usr/share` rule locally, place a regular file containing `{}` or a higher-numbered `.conf` file in `/etc/wireplumber/wireplumber.conf.d/` — symlinks to `/dev/null` are ignored by WirePlumber 0.5.)
-
-### 1. Build the `.deb` (run as a normal non-root user)
+Download the latest `.deb` and `.deb.sha256` from the [GitHub Releases](https://github.com/Datronizer/pebble-pipewire-fix/releases) page, then verify and install:
 
 ```bash
-./scripts/build-deb.sh
-```
+# 1. Verify download checksum
+sha256sum -c pebble-v3-pipewire-fix_*.deb.sha256
 
-This creates a reproducible `dist/pebble-v3-pipewire-fix_1.0.0-1_all.deb` and a matching `.sha256` checksum file.
+# 2. Install system-wide package (installs to /usr/share/wireplumber/wireplumber.conf.d/)
+sudo apt install ./pebble-v3-pipewire-fix_*.deb
 
-### 2. Install the `.deb`
-
-```bash
-sudo apt install ./dist/pebble-v3-pipewire-fix_1.0.0-1_all.deb
-```
-
-### 3. Activate and reset the speaker (run as your normal desktop user)
-
-```bash
+# 3. Restart WirePlumber (as your normal desktop user, NOT root)
 systemctl --user restart wireplumber
 ```
 
-Then **power-cycle the Pebble V3 once** (turn the knob off and back on, or replug USB) so the speaker boots at its clean native hardware gain without any previous `SET_CUR` corruption.
+Then **power-cycle the Pebble V3 once** (turn the knob off and back on, or replug USB) so the speaker boots cleanly at its untouched native hardware gain.
 
-*(Optional)* If a previous failed volume change left an unbalanced L/R route volume saved in WirePlumber's user state, reset the sink balance in your desktop sound settings (or via `wpctl set-volume @DEFAULT_AUDIO_SINK@ 1.0`).
+## Option 2: Build the `.deb` from Source
 
-## Option 2: Manual System-Wide Install (Without `.deb`)
+No `root` privileges are required to build:
+
+```bash
+./scripts/build-deb.sh
+sudo apt install ./dist/pebble-v3-pipewire-fix_*.deb
+systemctl --user restart wireplumber
+```
+
+Then power-cycle the Pebble V3 once.
+
+> **Note if switching from `scripts/install.sh`:** WirePlumber gives `/etc/wireplumber/wireplumber.conf.d/` precedence over `/usr/share/wireplumber/wireplumber.conf.d/`. Run `sudo ./scripts/uninstall.sh` first so an `/etc` copy does not shadow the `.deb`-managed file. (To intentionally override a `/usr/share` rule locally, place a regular file containing `{}` or a higher-numbered `.conf` file in `/etc/wireplumber/wireplumber.conf.d/` — symlinks to `/dev/null` are ignored by WirePlumber 0.5.)
+
+## Option 3: Manual System-Wide Install (Debian or Other Distros with WirePlumber 0.5+)
 
 Installs to `/etc/wireplumber/wireplumber.conf.d/51-pebble-v3-soft-mixer.conf`:
 
@@ -107,11 +112,14 @@ What a passing setup looks like:
 2. If installed via `.deb`, `dpkg --verify pebble-v3-pipewire-fix` passes with no output.
 3. `pactl list cards` shows `api.alsa.soft-mixer = "true"` and `api.alsa.disable-mixer-path = "true"` on the Pebble V3 card.
 4. `pactl list sinks` shows the Pebble V3 sink **without** `HW_VOLUME_CTRL` or `HW_MUTE_CTRL` in `Flags:`.
-5. **Functional test**: Play audio through the Pebble V3, drag the software volume slider up and down, and toggle software mute on and off — audio should scale smoothly and resume cleanly without dropping out or requiring a power cycle.
+5. **Functional test**: Play audio through the Pebble V3, adjust software volume, and toggle software mute — audio should scale smoothly and resume cleanly without dropping out or requiring a power cycle.
 
-### Note on Cold Reboots (`alsa-restore.service`)
+## Troubleshooting
 
-On Debian 13, `alsa-restore.service` saves and restores ALSA mixer states in `/var/lib/alsa/asound.state` across reboots. Because this fix prevents PipeWire from modifying the Pebble V3's ALSA hardware mixer, `asound.state` will normally preserve the clean default state (`PCM Playback Switch = true`, `PCM Playback Volume = 255, 255`). If you ever experience silence immediately after a cold boot, check `/var/lib/alsa/asound.state` and remove any stale `state.V3` block while the speaker is unplugged.
+* **`Notice: Download is performed unsandboxed as root ... couldn't be accessed by user '_apt'`**: Harmless Debian `apt` notice when installing a local `.deb` stored inside a private (`0700`) home directory. `apt` still installs the package cleanly.
+* **Unbalanced L/R volume after a prior crash**: If a previous failed volume write saved an asymmetric balance in WirePlumber's user state, reset the sink volume/balance in your desktop sound settings or run `wpctl set-volume @DEFAULT_AUDIO_SINK@ 1.0`.
+* **Cold reboots (`alsa-restore.service`)**: On Debian 13, `alsa-restore.service` restores ALSA mixer states from `/var/lib/alsa/asound.state`. If you ever experience silence immediately after a cold boot, unplug the speaker and remove any stale `state.V3` block from `/var/lib/alsa/asound.state`.
+* **Lag when click-dragging the KDE Plasma volume slider**: If `wpctl` and scroll-wheel volume changes are instant (~30 ms) but click-dragging Plasma's tray slider lags by ~1 second, this is an upstream KDE Plasma (`plasma-pa`) unthrottled `onMoved` event-flooding issue with high-polling-rate mice (e.g., 1000 Hz), unrelated to PipeWire's soft-mixer. Use scroll-wheel or media keys, or reduce mouse polling rate.
 
 ## Uninstall
 
@@ -125,6 +133,10 @@ On Debian 13, `alsa-restore.service` saves and restores ALSA mixer states in `/v
   sudo ./scripts/uninstall.sh
   systemctl --user restart wireplumber
   ```
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). If you have another Creative Pebble model or USB speaker with the same UAC 1.0 Feature Unit bug, open a **Hardware variant request** issue.
 
 ## License
 

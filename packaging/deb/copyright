@@ -1,6 +1,6 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: pebble-v3-pipewire-fix
-Source: local
+Source: https://github.com/Datronizer/pebble-pipewire-fix
 
 Files: *
 Copyright: 2026 Quoc Chien Truong

@@ -93,6 +93,7 @@ else
 fi
 
 if command -v dpkg-query >/dev/null 2>&1; then
+  # shellcheck disable=SC2016
   PKG_STATUS="$(dpkg-query -W -f='${Status}\n' pebble-v3-pipewire-fix 2>/dev/null || true)"
   if [ "$PKG_STATUS" = "install ok installed" ]; then
     if dpkg --verify pebble-v3-pipewire-fix >/dev/null 2>&1; then
@@ -107,6 +108,7 @@ echo ""
 echo "=== 2. WirePlumber Version ==="
 WP_CHECKED=0
 if command -v dpkg-query >/dev/null 2>&1 && command -v dpkg >/dev/null 2>&1; then
+  # shellcheck disable=SC2016
   WP_LINE="$(dpkg-query -W -f='${Status}\t${Version}\n' wireplumber 2>/dev/null || true)"
   if [[ "$WP_LINE" == "install ok installed"$'\t'* ]]; then
     WP_VER="${WP_LINE#*$'\t'}"

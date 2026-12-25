@@ -1,0 +1,181 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-and-static-checks:
+    name: ShellCheck & Static Security Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Validate bash syntax
+        run: |
+          set -euo pipefail
+          bash -n scripts/*.sh
+
+      - name: Run ShellCheck
+        run: |
+          set -euo pipefail
+          shellcheck -x -S style scripts/*.sh
+
+      - name: Static security assertions
+        run: |
+          set -euo pipefail
+          for s in scripts/*.sh; do
+            head -n 1 "$s" | grep -qx '#!/bin/bash -p' || { echo "Missing #!/bin/bash -p in $s"; exit 1; }
+            grep -qx 'set -euo pipefail' "$s" || { echo "Missing set -euo pipefail in $s"; exit 1; }
+          done
+          for mscript in preinst postinst prerm postrm config triggers; do
+            if [ -e "packaging/deb/${mscript}" ]; then
+              echo "Unexpected maintainer script in packaging/deb/: ${mscript}"
+              exit 1
+            fi
+          done
+
+  debian-13-build-and-test:
+    name: Debian 13 (trixie) Build, Lintian & Install Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container:
+      image: debian:trixie-slim
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Install Debian 13 build and verification dependencies
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates \
+            dpkg-dev \
+            lintian \
+            pipewire \
+            pipewire-bin \
+            wireplumber
+
+      - name: Validate WirePlumber SPA-JSON config with pw-config
+        run: |
+          set -euo pipefail
+          TMPP="$(mktemp -d)"
+          trap 'rm -rf -- "$TMPP"' EXIT
+          cp /usr/share/wireplumber/wireplumber.conf "${TMPP}/"
+          mkdir -p "${TMPP}/wireplumber.conf.d"
+          cp config/51-pebble-v3-soft-mixer.conf "${TMPP}/wireplumber.conf.d/"
+          OUT="$(PIPEWIRE_CONFIG_DIR="$TMPP" pw-config -n wireplumber.conf -N merge monitor.alsa.rules)"
+          printf '%s\n' "$OUT"
+          grep -Fq 'device.name = "~^alsa_card\\..+"' <<< "$OUT"
+          grep -Fq 'device.bus = "usb"' <<< "$OUT"
+          grep -Fq 'device.vendor.id = "0x041e"' <<< "$OUT"
+          grep -Fq 'device.product.id = "0x3272"' <<< "$OUT"
+          grep -Fq 'api.alsa.soft-mixer = true' <<< "$OUT"
+          grep -Fq 'api.alsa.disable-mixer-path = true' <<< "$OUT"
+
+      - name: Verify build-deb.sh refuses running as root
+        run: |
+          set -euo pipefail
+          if ./scripts/build-deb.sh >/dev/null 2>&1; then
+            echo "Error: build-deb.sh should have refused running as root"
+            exit 1
+          fi
+
+      - name: Build reproducible .deb twice and run Lintian as unprivileged user
+        run: |
+          set -euo pipefail
+          useradd -m -s /bin/bash builder
+          BUILD_COPY="/tmp/pebble-build"
+          rm -rf -- "$BUILD_COPY"
+          cp -a . "$BUILD_COPY"
+          chown -R builder:builder "$BUILD_COPY"
+
+          su -s /bin/bash builder -c "cd '${BUILD_COPY}' && ./scripts/build-deb.sh"
+          HASH1="$(awk '{print $1}' "${BUILD_COPY}"/dist/*.deb.sha256)"
+          sleep 2
+          su -s /bin/bash builder -c "cd '${BUILD_COPY}' && ./scripts/build-deb.sh"
+          HASH2="$(awk '{print $1}' "${BUILD_COPY}"/dist/*.deb.sha256)"
+
+          echo "Build 1 SHA-256: ${HASH1}"
+          echo "Build 2 SHA-256: ${HASH2}"
+          if [ "$HASH1" != "$HASH2" ]; then
+            echo "Error: non-reproducible .deb build!"
+            exit 1
+          fi
+
+          su -s /bin/bash builder -c "lintian --display-info --fail-on error '${BUILD_COPY}'/dist/*.deb"
+
+          mkdir -p dist
+          cp "${BUILD_COPY}"/dist/*.deb "${BUILD_COPY}"/dist/*.deb.sha256 dist/
+
+      - name: Test .deb install, verify.sh, dpkg --verify, and clean removal
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get install -y ./dist/*.deb
+          dpkg --verify pebble-v3-pipewire-fix
+          META="$(stat -c '%u:%g %a' /usr/share/wireplumber/wireplumber.conf.d/51-pebble-v3-soft-mixer.conf)"
+          [ "$META" = "0:0 644" ] || { echo "Unexpected metadata: $META"; exit 1; }
+          cmp -s config/51-pebble-v3-soft-mixer.conf /usr/share/wireplumber/wireplumber.conf.d/51-pebble-v3-soft-mixer.conf
+          ./scripts/verify.sh
+
+          # install.sh must refuse creating a duplicate /etc file while .deb is installed
+          if ./scripts/install.sh >/dev/null 2>&1; then
+            echo "Error: install.sh should refuse when .deb config exists"
+            exit 1
+          fi
+
+          apt-get remove -y pebble-v3-pipewire-fix
+          [ ! -e /usr/share/wireplumber/wireplumber.conf.d/51-pebble-v3-soft-mixer.conf ]
+
+      - name: Test manual install.sh, symlink defense, and uninstall.sh
+        run: |
+          set -euo pipefail
+          # Symlink attack defense test
+          mkdir -p /etc/wireplumber/wireplumber.conf.d
+          ln -s /etc/passwd /etc/wireplumber/wireplumber.conf.d/51-pebble-v3-soft-mixer.conf
+          if ./scripts/install.sh >/dev/null 2>&1; then
+            echo "Error: install.sh must refuse symlink target"
+            exit 1
+          fi
+          rm -f /etc/wireplumber/wireplumber.conf.d/51-pebble-v3-soft-mixer.conf
+
+          # Normal manual install + verify + uninstall
+          ./scripts/install.sh
+          META="$(stat -c '%u:%g %a' /etc/wireplumber/wireplumber.conf.d/51-pebble-v3-soft-mixer.conf)"
+          [ "$META" = "0:0 644" ] || { echo "Unexpected metadata: $META"; exit 1; }
+          cmp -s config/51-pebble-v3-soft-mixer.conf /etc/wireplumber/wireplumber.conf.d/51-pebble-v3-soft-mixer.conf
+          ./scripts/verify.sh
+          ./scripts/uninstall.sh
+          [ ! -e /etc/wireplumber/wireplumber.conf.d/51-pebble-v3-soft-mixer.conf ]
+
+      - name: Upload built .deb artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pebble-v3-pipewire-fix-deb
+          path: |
+            dist/*.deb
+            dist/*.deb.sha256
+          if-no-files-found: error
+          retention-days: 14

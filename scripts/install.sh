@@ -33,6 +33,7 @@ fi
 
 WP_OK=0
 if command -v dpkg-query >/dev/null 2>&1 && command -v dpkg >/dev/null 2>&1; then
+  # shellcheck disable=SC2016
   WP_LINE="$(dpkg-query -W -f='${Status}\t${Version}\n' wireplumber 2>/dev/null || true)"
   if [[ "$WP_LINE" == "install ok installed"$'\t'* ]]; then
     WP_VER="${WP_LINE#*$'\t'}"

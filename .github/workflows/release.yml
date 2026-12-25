@@ -1,0 +1,258 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-[0-9]+'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing git tag to publish (e.g. v1.0.0)'
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-verify:
+    name: Build & Verify Debian 13 Package
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container:
+      image: debian:trixie-slim
+    permissions:
+      contents: read
+    outputs:
+      release_tag: ${{ steps.resolve_tag.outputs.tag }}
+      deb_filename: ${{ steps.build.outputs.deb_filename }}
+      deb_sha256: ${{ steps.build.outputs.deb_sha256 }}
+    steps:
+      - name: Resolve and validate release tag
+        id: resolve_tag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]]; then
+            echo "Error: release tag must match vX.Y.Z or vX.Y.Z-R (got: ${TAG})" >&2
+            exit 1
+          fi
+          printf 'tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout exact release tag
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: refs/tags/${{ steps.resolve_tag.outputs.tag }}
+          persist-credentials: false
+
+      - name: Install Debian 13 build and verification dependencies
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates \
+            dpkg-dev \
+            lintian \
+            pipewire \
+            pipewire-bin \
+            shellcheck \
+            wireplumber
+
+      - name: Verify tag matches packaging/deb/control and changelog Version
+        env:
+          RELEASE_TAG: ${{ steps.resolve_tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          PKG_VER="$(awk '/^Version:[[:space:]]*/ { sub(/^Version:[[:space:]]*/, ""); print; exit }' < packaging/deb/control)"
+          CL_VER="$(dpkg-parsechangelog -l packaging/deb/changelog -SVersion)"
+          if [ "$CL_VER" != "$PKG_VER" ]; then
+            echo "Error: changelog version (${CL_VER}) != control version (${PKG_VER})" >&2
+            exit 1
+          fi
+          TAG_VER="${RELEASE_TAG#v}"
+          if [[ "$TAG_VER" == *-* ]]; then
+            if [ "$PKG_VER" != "$TAG_VER" ]; then
+              echo "Error: git tag ${RELEASE_TAG} does not match package version (${PKG_VER})" >&2
+              exit 1
+            fi
+          else
+            if [[ ! "$PKG_VER" =~ ^${TAG_VER//./\\.}(-[0-9]+)?$ ]]; then
+              echo "Error: git tag ${RELEASE_TAG} does not match package version (${PKG_VER})" >&2
+              exit 1
+            fi
+          fi
+          echo "Verified tag ${RELEASE_TAG} matches control & changelog version ${PKG_VER}"
+
+      - name: Run script lint and WirePlumber config assertions
+        run: |
+          set -euo pipefail
+          bash -n scripts/*.sh
+          shellcheck -x -S style scripts/*.sh
+          TMPP="$(mktemp -d)"
+          trap 'rm -rf -- "$TMPP"' EXIT
+          cp /usr/share/wireplumber/wireplumber.conf "${TMPP}/"
+          mkdir -p "${TMPP}/wireplumber.conf.d"
+          cp config/51-pebble-v3-soft-mixer.conf "${TMPP}/wireplumber.conf.d/"
+          OUT="$(PIPEWIRE_CONFIG_DIR="$TMPP" pw-config -n wireplumber.conf -N merge monitor.alsa.rules)"
+          grep -Fq 'device.name = "~^alsa_card\\..+"' <<< "$OUT"
+          grep -Fq 'device.bus = "usb"' <<< "$OUT"
+          grep -Fq 'device.vendor.id = "0x041e"' <<< "$OUT"
+          grep -Fq 'device.product.id = "0x3272"' <<< "$OUT"
+          grep -Fq 'api.alsa.soft-mixer = true' <<< "$OUT"
+          grep -Fq 'api.alsa.disable-mixer-path = true' <<< "$OUT"
+
+      - name: Build reproducible .deb and run Lintian as unprivileged user
+        id: build
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          useradd -m -s /bin/bash builder
+          BUILD_COPY="/tmp/pebble-release-build"
+          rm -rf -- "$BUILD_COPY"
+          cp -a . "$BUILD_COPY"
+          chown -R builder:builder "$BUILD_COPY"
+
+          su -s /bin/bash builder -c "cd '${BUILD_COPY}' && ./scripts/build-deb.sh"
+          HASH1="$(awk '{print $1}' "${BUILD_COPY}"/dist/*.deb.sha256)"
+          sleep 2
+          su -s /bin/bash builder -c "cd '${BUILD_COPY}' && ./scripts/build-deb.sh"
+          HASH2="$(awk '{print $1}' "${BUILD_COPY}"/dist/*.deb.sha256)"
+
+          if [ "$HASH1" != "$HASH2" ]; then
+            echo "Error: non-reproducible release build!" >&2
+            exit 1
+          fi
+
+          su -s /bin/bash builder -c "lintian --display-info --fail-on error '${BUILD_COPY}'/dist/*.deb"
+
+          mkdir -p dist
+          cp "${BUILD_COPY}"/dist/*.deb "${BUILD_COPY}"/dist/*.deb.sha256 dist/
+          DEBS=(dist/*.deb)
+          if [ "${#DEBS[@]}" -ne 1 ]; then
+            echo "Error: expected exactly 1 .deb file, found ${#DEBS[@]}" >&2
+            exit 1
+          fi
+          DEB_FILE="$(basename -- "${DEBS[0]}")"
+          if [[ ! "$DEB_FILE" =~ ^pebble-v3-pipewire-fix_[0-9][A-Za-z0-9.+:~-]*_all\.deb$ ]]; then
+            echo "Error: unexpected .deb filename: ${DEB_FILE}" >&2
+            exit 1
+          fi
+
+          printf 'deb_filename=%s\n' "$DEB_FILE" >> "$GITHUB_OUTPUT"
+          printf 'deb_sha256=%s\n' "$HASH1" >> "$GITHUB_OUTPUT"
+
+      - name: Verify Debian 13 package install and clean removal
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get install -y ./dist/*.deb
+          dpkg --verify pebble-v3-pipewire-fix
+          ./scripts/verify.sh
+          apt-get remove -y pebble-v3-pipewire-fix
+
+      - name: Upload verified release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-deb
+          path: |
+            dist/*.deb
+            dist/*.deb.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-and-verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-deb
+          path: release-artifacts
+
+      - name: Verify downloaded artifacts and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.build-and-verify.outputs.release_tag }}
+          DEB_FILENAME: ${{ needs.build-and-verify.outputs.deb_filename }}
+          DEB_SHA256: ${{ needs.build-and-verify.outputs.deb_sha256 }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]]; then
+            echo "Error: invalid release tag" >&2
+            exit 1
+          fi
+          if [[ ! "$DEB_FILENAME" =~ ^pebble-v3-pipewire-fix_[0-9][A-Za-z0-9.+:~-]*_all\.deb$ ]]; then
+            echo "Error: invalid .deb filename" >&2
+            exit 1
+          fi
+          if [[ ! "$DEB_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "Error: invalid SHA-256" >&2
+            exit 1
+          fi
+
+          cd release-artifacts
+          [ "$(cat -- "${DEB_FILENAME}.sha256")" = "${DEB_SHA256}  ${DEB_FILENAME}" ] || {
+            echo "Error: unexpected .sha256 file content!" >&2
+            exit 1
+          }
+          sha256sum -c -- "${DEB_FILENAME}.sha256"
+          ACTUAL_SHA="$(sha256sum -- "$DEB_FILENAME" | awk '{print $1}')"
+          if [ "$ACTUAL_SHA" != "$DEB_SHA256" ]; then
+            echo "Error: SHA-256 mismatch between build and publish jobs!" >&2
+            exit 1
+          fi
+
+          NOTES_FILE="$(mktemp)"
+          trap 'rm -f -- "$NOTES_FILE"' EXIT
+          cat <<EOF > "$NOTES_FILE"
+          ## Creative Pebble V3 PipeWire / WirePlumber Fix (${RELEASE_TAG})
+
+          System-wide WirePlumber 0.5 configuration package for **Creative Pebble V3** USB speakers (\`041e:3272\`) on **Debian 13 (trixie)**.
+
+          ### Verify & Install
+
+          \`\`\`bash
+          # 1. Verify checksum
+          sha256sum -c ${DEB_FILENAME}.sha256
+
+          # 2. Install system-wide package
+          sudo apt install ./${DEB_FILENAME}
+
+          # 3. Restart WirePlumber as your normal desktop user
+          systemctl --user restart wireplumber
+          \`\`\`
+
+          Then **power-cycle your Pebble V3 once** so its hardware mixer boots in a clean default state.
+
+          ### Artifact Checksum (SHA-256)
+
+          \`\`\`text
+          ${DEB_SHA256}  ${DEB_FILENAME}
+          \`\`\`
+          EOF
+
+          gh release create "$RELEASE_TAG" \
+            --repo "$REPO" \
+            --title "pebble-v3-pipewire-fix ${RELEASE_TAG}" \
+            --notes-file "$NOTES_FILE" \
+            --verify-tag \
+            -- "$DEB_FILENAME" "${DEB_FILENAME}.sha256"
